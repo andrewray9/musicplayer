@@ -1,0 +1,9 @@
+Package: com.example.jbplayer
+Name: JBPlayer
+Version: 1.0.0
+Architecture: iphoneos-arm
+Description: Simple audio player with spectrum visualizer
+Maintainer: you
+Author: you
+Section: Multimedia
+Depends: firmware (>= 12.0)
