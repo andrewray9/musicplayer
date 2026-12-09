@@ -47,9 +47,9 @@ static UIColor *paletteColor(NSString *key) {
 
 static UIColor *accentFromImage(UIImage *img, NSString *key) {
     if (!img.CGImage) return paletteColor(key);
-    const int N = 16; uint8_t px[N * N * 4];
+    enum { N = 16 }; uint8_t px[N * N * 4];
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef c = CGBitmapContextCreate(px, N, N, 8, N * 4, cs, kCGImageAlphaPremultipliedLast);
+    CGContextRef c = CGBitmapContextCreate(px, N, N, 8, N * 4, cs, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
     CGColorSpaceRelease(cs);
     if (!c) return paletteColor(key);
     CGContextDrawImage(c, CGRectMake(0, 0, N, N), img.CGImage);
