@@ -205,8 +205,8 @@ static NSString *fmt(double s) { int t = (int)s; return [NSString stringWithForm
 - (void)setupRemote {
     MPRemoteCommandCenter *rc = MPRemoteCommandCenter.sharedCommandCenter;
     __weak PlayerVC *ws = self;
-    [rc.playCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { if (!ws->_node.isPlaying) [ws toggle]; return MPRemoteCommandHandlerStatusSuccess; }];
-    [rc.pauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { if (ws->_node.isPlaying) [ws toggle]; return MPRemoteCommandHandlerStatusSuccess; }];
+    [rc.playCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { PlayerVC *s = ws; if (s && !s->_node.isPlaying) [s toggle]; return MPRemoteCommandHandlerStatusSuccess; }];
+    [rc.pauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { PlayerVC *s = ws; if (s && s->_node.isPlaying) [s toggle]; return MPRemoteCommandHandlerStatusSuccess; }];
     [rc.togglePlayPauseCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { [ws toggle]; return MPRemoteCommandHandlerStatusSuccess; }];
     [rc.nextTrackCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { [ws nextTrack]; return MPRemoteCommandHandlerStatusSuccess; }];
     [rc.previousTrackCommand addTargetWithHandler:^(MPRemoteCommandEvent *e) { [ws prevTrack]; return MPRemoteCommandHandlerStatusSuccess; }];
@@ -223,7 +223,7 @@ static NSString *fmt(double s) { int t = (int)s; return [NSString stringWithForm
 
 // ---------- App ----------
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
-@property (strong) UIWindow *window;
+@property (nonatomic, strong) UIWindow *window;
 @end
 @implementation AppDelegate
 - (BOOL)application:(UIApplication *)a didFinishLaunchingWithOptions:(NSDictionary *)o {
