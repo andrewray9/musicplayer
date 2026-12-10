@@ -1,5 +1,5 @@
 Package: com.example.jbplayer
-Name: Music :)
+Name: Music
 Version: 1.1.0
 Architecture: iphoneos-arm
 Description: Simple audio player with spectrum visualizer
