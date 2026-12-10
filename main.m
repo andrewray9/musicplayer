@@ -79,6 +79,29 @@ static UIImage *artFromAsset(AVAsset *a) {
     return nil;
 }
 
+// ---------- Playlist import helpers ----------
+static NSString *matchKey(NSString *s) {
+    NSString *f = [s stringByFoldingWithOptions:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch locale:nil] ?: @"";
+    return [[f componentsSeparatedByCharactersInSet:NSCharacterSet.alphanumericCharacterSet.invertedSet] componentsJoinedByString:@""];
+}
+
+static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
+    NSMutableArray *rows = [NSMutableArray array], *row = [NSMutableArray array];
+    NSMutableString *field = [NSMutableString string]; BOOL quoted = NO;
+    for (NSUInteger i = 0; i < text.length; i++) {
+        unichar c = [text characterAtIndex:i];
+        if (c == '"') {
+            if (quoted && i + 1 < text.length && [text characterAtIndex:i + 1] == '"') { [field appendString:@"\""]; i++; }
+            else quoted = !quoted;
+        } else if (!quoted && (c == ',' || c == '\n')) {
+            [row addObject:[field copy]]; [field setString:@""];
+            if (c == '\n') { [rows addObject:row]; row = [NSMutableArray array]; }
+        } else if (c != '\r' && c != 0xFEFF) [field appendFormat:@"%C", c];
+    }
+    if (field.length || row.count) { [row addObject:[field copy]]; [rows addObject:row]; }
+    return rows;
+}
+
 // ---------- Track ----------
 @interface Track : NSObject
 @property (copy) NSString *path, *title, *artist;
@@ -111,6 +134,8 @@ static UIImage *artFromAsset(AVAsset *a) {
 @property (nonatomic) NSInteger index;
 @property (nonatomic) BOOL repeatOn, shuffleOn;
 @property (nonatomic, strong) NSMutableSet<NSString *> *favs;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSString *> *> *lists;
+- (void)saveLists;
 @property (nonatomic, strong) UIColor *accent;
 @property (nonatomic, strong) UIImage *currentArt;
 @property (nonatomic, strong) NSArray<NSNumber *> *wave;
@@ -132,6 +157,7 @@ static UIImage *artFromAsset(AVAsset *a) {
     self = [super init]; if (!self) return nil;
     _sr = 44100; _index = -1; _queue = @[]; _library = @[]; _accent = paletteColor(@"x");
     _favs = [NSMutableSet setWithArray:[NSUserDefaults.standardUserDefaults arrayForKey:@"favs"] ?: @[]];
+    _lists = [NSMutableDictionary dictionaryWithDictionary:[NSUserDefaults.standardUserDefaults dictionaryForKey:@"playlists"] ?: @{}];
     AVAudioSession *s = AVAudioSession.sharedInstance;
     [s setCategory:AVAudioSessionCategoryPlayback error:nil]; [s setActive:YES error:nil];
     _engine = [AVAudioEngine new]; _node = [AVAudioPlayerNode new]; [_engine attachNode:_node];
@@ -240,6 +266,7 @@ static UIImage *artFromAsset(AVAsset *a) {
     [self changed];
 }
 
+- (void)saveLists { [NSUserDefaults.standardUserDefaults setObject:_lists forKey:@"playlists"]; }
 - (BOOL)isFav:(Track *)t { return t && [_favs containsObject:t.path]; }
 - (void)toggleFav {
     Track *t = self.current; if (!t) return;
@@ -269,7 +296,16 @@ static UIImage *artFromAsset(AVAsset *a) {
         double mx = 0.0001; double v[WAVE_BARS];
         for (int i = 0; i < WAVE_BARS; i++) { v[i] = counts[i] ? sums[i] / counts[i] : 0; mx = MAX(mx, v[i]); }
         NSMutableArray *arr = [NSMutableArray array];
-        for (int i = 0; i < WAVE_BARS; i++) [arr addObject:@(MAX(0.05, sqrt(v[i] / mx)))];
+        // Stretch the 5th-95th percentile range so loud songs don't look like a solid block.
+        NSMutableArray<NSNumber *> *sorted = [NSMutableArray array];
+        for (int i = 0; i < WAVE_BARS; i++) [sorted addObject:@(v[i])];
+        [sorted sortUsingSelector:@selector(compare:)];
+        double lo = sorted[WAVE_BARS / 20].doubleValue, hi = sorted[WAVE_BARS - 1 - WAVE_BARS / 20].doubleValue;
+        double range = MAX(hi - lo, mx * 0.05);
+        for (int i = 0; i < WAVE_BARS; i++) {
+            double n = MAX(0, MIN(1, (v[i] - lo) / range));
+            [arr addObject:@(0.12 + 0.88 * pow(n, 1.6))];
+        }
         dispatch_async(dispatch_get_main_queue(), ^{
             if (g == self->_waveGen) { self.wave = arr; [self post:kWaveReady]; }
         });
@@ -408,6 +444,17 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
 - (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self scrub:t ended:YES]; }
 @end
 
+// ---------- Volume slider, vertically centered ----------
+@interface CenteredVolumeView : MPVolumeView
+@end
+@implementation CenteredVolumeView
+- (CGRect)volumeSliderRectForBounds:(CGRect)bounds {
+    CGRect r = [super volumeSliderRectForBounds:bounds];
+    r.origin.y = CGRectGetMidY(bounds) - r.size.height / 2;
+    return r;
+}
+@end
+
 // ---------- Now Playing screen ----------
 @interface NowPlayingVC : UIViewController {
     CAGradientLayer *_grad; UIImageView *_bgArt, *_art; UIVisualEffectView *_blur;
@@ -448,13 +495,13 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _menu = [self icon:IconMenu action:@selector(back)];
     _prev = [self icon:IconPrev action:@selector(doPrev)];
     _next = [self icon:IconNext action:@selector(doNext)];
-    _play = [self icon:IconPlay action:@selector(doToggle)]; _play.inset = 24;
+    _play = [self icon:IconPlay action:@selector(doToggle)]; _play.inset = 24; _play.clipsToBounds = YES;
     _heart = [self icon:IconHeart action:@selector(doHeart)];
     _rep = [self icon:IconRepeat action:@selector(doRepeat)];
     _shuf = [self icon:IconShuffle action:@selector(doShuffle)];
     _vl = [self icon:IconVolLow action:@selector(noop)]; _vh = [self icon:IconVolHigh action:@selector(noop)];
     _vl.userInteractionEnabled = _vh.userInteractionEnabled = NO;
-    _vol = [[MPVolumeView alloc] initWithFrame:CGRectZero]; _vol.showsRouteButton = NO; [self.view addSubview:_vol];
+    _vol = [[CenteredVolumeView alloc] initWithFrame:CGRectZero]; _vol.showsRouteButton = NO; [self.view addSubview:_vol];
 
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(reload) name:kTrackChanged object:nil];
@@ -491,7 +538,7 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _vl.frame = CGRectMake(100, rowY, 16, 24);
     CGFloat sx = W - 24 - 26, vx = sx - 36;
     _shuf.frame = CGRectMake(sx, rowY, 26, 24); _vh.frame = CGRectMake(vx, rowY, 24, 24);
-    _vol.frame = CGRectMake(122, rowY - 3, vx - 8 - 122, 30);
+    _vol.frame = CGRectMake(115, rowY - 3, vx - 8 - 115, 30);
     [self styleVolume];
 }
 
@@ -547,7 +594,8 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
 @end
 
 // ---------- Library screen ----------
-@interface LibraryVC : UIViewController <UITableViewDataSource, UITableViewDelegate> {
+@interface LibraryVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate> {
+    UISearchBar *_search; UIButton *_back; NSString *_openList; NSArray<NSString *> *_names;
     CAGradientLayer *_grad; UILabel *_head, *_sub, *_empty; UISegmentedControl *_seg; UITableView *_table;
     IconButton *_shufAll, *_miniPlay; UIView *_mini; UIImageView *_miniArt; UILabel *_miniTitle, *_miniArtist;
     NSArray<Track *> *_shown;
@@ -564,11 +612,18 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _head = [UILabel new]; _head.text = @"Library"; _head.font = [UIFont boldSystemFontOfSize:34]; _head.textColor = UIColor.whiteColor; [self.view addSubview:_head];
     _sub = [UILabel new]; _sub.font = [UIFont systemFontOfSize:13]; _sub.textColor = [UIColor colorWithWhite:0.7 alpha:1]; [self.view addSubview:_sub];
     _shufAll = [[IconButton alloc] initWithIcon:IconShuffle]; [_shufAll addTarget:self action:@selector(shuffleAll) forControlEvents:UIControlEventTouchUpInside]; [self.view addSubview:_shufAll];
-    _seg = [[UISegmentedControl alloc] initWithItems:@[@"All songs", @"Favorites"]]; _seg.selectedSegmentIndex = 0;
-    [_seg addTarget:self action:@selector(refresh) forControlEvents:UIControlEventValueChanged]; [self.view addSubview:_seg];
+    _seg = [[UISegmentedControl alloc] initWithItems:@[@"All songs", @"Favorites", @"Playlists"]]; _seg.selectedSegmentIndex = 0;
+    [_seg addTarget:self action:@selector(segChanged) forControlEvents:UIControlEventValueChanged]; [self.view addSubview:_seg];
     _table = [UITableView new]; _table.backgroundColor = UIColor.clearColor; _table.dataSource = self; _table.delegate = self;
     _table.rowHeight = 66; _table.separatorColor = [UIColor colorWithWhite:1 alpha:0.12]; _table.separatorInset = UIEdgeInsetsMake(0, 90, 0, 0);
     _table.tableFooterView = [UIView new]; [self.view addSubview:_table];
+    _table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    [_table addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPress:)]];
+    _search = [UISearchBar new]; _search.searchBarStyle = UISearchBarStyleMinimal; _search.barStyle = UIBarStyleBlack;
+    _search.keyboardAppearance = UIKeyboardAppearanceDark; _search.placeholder = @"Search"; _search.delegate = self; [self.view addSubview:_search];
+    _back = [UIButton buttonWithType:UIButtonTypeSystem]; [_back setTitle:@"‹ All playlists" forState:UIControlStateNormal];
+    _back.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeft;
+    [_back addTarget:self action:@selector(segChanged) forControlEvents:UIControlEventTouchUpInside]; [self.view addSubview:_back];
     _empty = [UILabel new]; _empty.numberOfLines = 0; _empty.textAlignment = NSTextAlignmentCenter; _empty.textColor = [UIColor colorWithWhite:0.6 alpha:1]; [self.view addSubview:_empty];
 
     _mini = [UIView new]; _mini.backgroundColor = [UIColor colorWithWhite:0.2 alpha:0.96]; _mini.layer.cornerRadius = 10; _mini.clipsToBounds = YES; _mini.hidden = YES;
@@ -593,7 +648,8 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _head.frame = CGRectMake(24, top + 12, W - 100, 40); _sub.frame = CGRectMake(24, top + 52, W - 100, 18);
     _shufAll.frame = CGRectMake(W - 24 - 30, top + 24, 30, 24);
     _seg.frame = CGRectMake(24, top + 82, W - 48, 30);
-    _table.frame = CGRectMake(0, top + 124, W, H - top - 124);
+    _search.frame = CGRectMake(16, top + 116, W - 32, 44); _back.frame = CGRectMake(24, top + 50, 160, 24);
+    _table.frame = CGRectMake(0, top + 164, W, H - top - 164);
     _table.contentInset = UIEdgeInsetsMake(0, 0, _mini.hidden ? bot : 72 + bot, 0);
     _empty.frame = CGRectMake(24, top + 200, W - 48, 100);
     _mini.frame = CGRectMake(12, H - bot - 64, W - 24, 56);
@@ -601,14 +657,39 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _miniArtist.frame = CGRectMake(58, 30, W - 24 - 58 - 56, 16); _miniPlay.frame = CGRectMake(W - 24 - 50, 4, 48, 48);
 }
 
+- (void)segChanged { _openList = nil; _search.text = @""; [_search resignFirstResponder]; [self refresh]; }
+- (void)searchBar:(UISearchBar *)b textDidChange:(NSString *)t { [self refresh]; }
+- (void)searchBarSearchButtonClicked:(UISearchBar *)b { [b resignFirstResponder]; }
+- (BOOL)showingNames { return _seg.selectedSegmentIndex == 2 && !_openList; }
+
 - (void)refresh {
     Player *p = PL; NSArray<Track *> *all = p.library ?: @[];
-    if (_seg.selectedSegmentIndex == 1) {
-        NSMutableArray *f = [NSMutableArray array]; for (Track *t in all) if ([p isFav:t]) [f addObject:t]; _shown = f;
-    } else _shown = all;
+    NSString *q = _search.text ?: @"";
+    NSMutableArray<Track *> *source = [NSMutableArray array];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    if ([self showingNames]) {
+        for (NSString *n in [p.lists.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)])
+            if (!q.length || [n localizedStandardContainsString:q]) [names addObject:n];
+    } else if (_seg.selectedSegmentIndex == 2) {
+        for (NSString *path in p.lists[_openList])
+            for (Track *t in all) if ([t.path isEqualToString:path]) { [source addObject:t]; break; }
+    } else {
+        for (Track *t in all) if (_seg.selectedSegmentIndex == 0 || [p isFav:t]) [source addObject:t];
+    }
+    if (q.length) {
+        NSMutableArray<Track *> *hits = [NSMutableArray array];
+        for (Track *t in source) if ([t.title localizedStandardContainsString:q] || [t.artist localizedStandardContainsString:q]) [hits addObject:t];
+        source = hits;
+    }
+    _shown = source; _names = names;
+    _head.text = _openList ?: @"Library";
+    _back.hidden = (_openList == nil); _sub.hidden = !_back.hidden; _back.tintColor = p.accent;
     _sub.text = [NSString stringWithFormat:@"%lu songs", (unsigned long)all.count];
-    _empty.hidden = _shown.count > 0;
-    _empty.text = _seg.selectedSegmentIndex == 1 ? @"No favorites yet.\nTap the heart on the player screen." : @"No songs found.\nCopy audio files to\n/var/mobile/Media/Music";
+    _empty.hidden = [self showingNames] || _shown.count > 0;
+    if (q.length) _empty.text = @"No matches.";
+    else if (_openList) _empty.text = @"This playlist is empty.\nPress and hold a song to add it.";
+    else if (_seg.selectedSegmentIndex == 1) _empty.text = @"No favorites yet.\nTap the heart on the player screen.";
+    else _empty.text = @"No songs found.\nCopy audio files to\n/var/mobile/Media/Music";
     Track *c = p.current; _mini.hidden = (c == nil);
     if (c) {
         _miniTitle.text = c.title; _miniArtist.text = c.artist; _miniArt.image = c.thumb ?: placeholderThumb();
@@ -618,7 +699,7 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     [_table reloadData]; [self.view setNeedsLayout];
 }
 
-- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return _shown.count; }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return [self showingNames] ? _names.count + 1 : _shown.count; }
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
     UITableViewCell *c = [tv dequeueReusableCellWithIdentifier:@"c"];
     if (!c) {
@@ -628,6 +709,14 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
         c.imageView.layer.cornerRadius = 4; c.imageView.clipsToBounds = YES;
         c.selectedBackgroundView = ({ UIView *v = [UIView new]; v.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12]; v; });
     }
+    if ([self showingNames]) {
+        BOOL isNew = (ip.row == 0);
+        c.imageView.image = nil;
+        c.textLabel.text = isNew ? @"+ New or import playlist" : _names[ip.row - 1];
+        c.textLabel.textColor = isNew ? PL.accent : UIColor.whiteColor;
+        c.detailTextLabel.text = isNew ? nil : [NSString stringWithFormat:@"%lu songs", (unsigned long)PL.lists[_names[ip.row - 1]].count];
+        return c;
+    }
     Track *t = _shown[ip.row];
     c.textLabel.text = t.title; c.imageView.image = t.thumb ?: placeholderThumb();
     c.detailTextLabel.text = t.duration > 0 ? [NSString stringWithFormat:@"%@  ·  %@", t.artist, fmtTime(t.duration)] : t.artist;
@@ -636,9 +725,122 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
 }
 - (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tv deselectRowAtIndexPath:ip animated:YES];
+    [_search resignFirstResponder];
+    if ([self showingNames]) {
+        if (ip.row == 0) [self newPlaylistWith:nil];
+        else { _openList = _names[ip.row - 1]; _search.text = @""; [self refresh]; }
+        return;
+    }
     Track *t = _shown[ip.row];
     if (t != PL.current) [PL playQueue:_shown index:ip.row];
     [self openPlayer];
+}
+- (void)add:(NSString *)path to:(NSString *)name {
+    NSArray<NSString *> *items = PL.lists[name] ?: @[];
+    if (path && ![items containsObject:path]) items = [items arrayByAddingObject:path];
+    PL.lists[name] = items; [PL saveLists]; [self refresh];
+}
+- (void)newPlaylistWith:(NSString *)path {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"New playlist" message:nil preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *f) { f.placeholder = @"Name"; }];
+    __weak UIAlertController *wa = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Create" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSString *n = [wa.textFields.firstObject.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (n.length) [self add:path to:n];
+    }]];
+    if (!path) [a addAction:[UIAlertAction actionWithTitle:@"Import from files" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self importFiles]; });
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (Track *)findTitle:(NSString *)title artist:(NSString *)artist {
+    NSString *t = matchKey(title), *a = matchKey([[artist componentsSeparatedByCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@";,"]] firstObject]);
+    if (!t.length) return nil;
+    for (Track *k in PL.library)
+        if ([matchKey(k.title) isEqualToString:t] && (!a.length || [matchKey(k.artist) containsString:a])) return k;
+    for (Track *k in PL.library) {
+        NSString *file = matchKey(k.path.lastPathComponent.stringByDeletingPathExtension);
+        if ([file containsString:t] && a.length && [file containsString:a]) return k;
+    }
+    return nil;
+}
+- (void)importFiles {
+    NSMutableString *report = [NSMutableString string];
+    for (NSString *dir in @[@"/var/mobile/Media/Music", @"/var/mobile/Media/Downloads", @"/var/mobile/Documents"]) {
+        for (NSString *rel in [NSFileManager.defaultManager enumeratorAtPath:dir]) {
+            NSString *ext = rel.pathExtension.lowercaseString;
+            BOOL csv = [ext isEqualToString:@"csv"];
+            if (!csv && ![ext hasPrefix:@"m3u"]) continue;
+            NSString *file = [dir stringByAppendingPathComponent:rel];
+            NSString *text = [NSString stringWithContentsOfFile:file encoding:NSUTF8StringEncoding error:nil]
+                ?: [NSString stringWithContentsOfFile:file encoding:NSISOLatin1StringEncoding error:nil];
+            if (!text) continue;
+            NSMutableArray<NSString *> *paths = [NSMutableArray array]; NSUInteger total = 0;
+            if (csv) {
+                NSArray<NSArray<NSString *> *> *rows = parseCSV(text);
+                NSInteger ti = -1, ai = -1;
+                for (NSUInteger i = 0; i < rows.firstObject.count; i++) {
+                    NSString *h = rows.firstObject[i];
+                    if ([h isEqualToString:@"Track Name"]) ti = i;
+                    if ([h hasPrefix:@"Artist Name"]) ai = i;
+                }
+                if (ti < 0) continue;
+                for (NSUInteger r = 1; r < rows.count; r++) {
+                    if ((NSInteger)rows[r].count <= MAX(ti, ai)) continue;
+                    total++;
+                    Track *k = [self findTitle:rows[r][ti] artist:ai < 0 ? @"" : rows[r][ai]];
+                    if (k && ![paths containsObject:k.path]) [paths addObject:k.path];
+                }
+            } else {
+                for (NSString *raw in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+                    NSString *line = [raw stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                    if (!line.length || [line hasPrefix:@"#"]) continue;
+                    total++;
+                    NSString *name = [line stringByReplacingOccurrencesOfString:@"\\" withString:@"/"].lastPathComponent;
+                    for (Track *k in PL.library)
+                        if ([k.path.lastPathComponent caseInsensitiveCompare:name] == NSOrderedSame) {
+                            if (![paths containsObject:k.path]) [paths addObject:k.path];
+                            break;
+                        }
+                }
+            }
+            NSString *list = rel.lastPathComponent.stringByDeletingPathExtension;
+            if (paths.count) PL.lists[list] = paths;
+            [report appendFormat:@"%@: %lu of %lu songs\n", list, (unsigned long)paths.count, (unsigned long)total];
+        }
+    }
+    [PL saveLists]; [self refresh];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Import" message:report.length ? report : @"No .csv or .m3u files found." preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (void)longPress:(UILongPressGestureRecognizer *)g {
+    if (g.state != UIGestureRecognizerStateBegan || [self showingNames]) return;
+    NSIndexPath *ip = [_table indexPathForRowAtPoint:[g locationInView:_table]];
+    if (!ip) return;
+    [_search resignFirstResponder];
+    Track *t = _shown[ip.row]; NSString *path = t.path;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:t.title message:@"Add to playlist" preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *n in [PL.lists.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)])
+        [a addAction:[UIAlertAction actionWithTitle:n style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self add:path to:n]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"New playlist…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self newPlaylistWith:path]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    a.popoverPresentationController.sourceView = _table;
+    a.popoverPresentationController.sourceRect = [_table rectForRowAtIndexPath:ip];
+    [self presentViewController:a animated:YES completion:nil];
+}
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip {
+    return _seg.selectedSegmentIndex == 2 && !([self showingNames] && ip.row == 0);
+}
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)ip {
+    if (style != UITableViewCellEditingStyleDelete) return;
+    if ([self showingNames]) [PL.lists removeObjectForKey:_names[ip.row - 1]];
+    else {
+        NSMutableArray<NSString *> *items = [PL.lists[_openList] mutableCopy];
+        [items removeObject:_shown[ip.row].path]; PL.lists[_openList] = items;
+    }
+    [PL saveLists]; [self refresh];
 }
 - (void)openPlayer { [self.navigationController pushViewController:[NowPlayingVC new] animated:YES]; }
 - (void)miniToggle { [PL toggle]; }
