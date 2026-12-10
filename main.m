@@ -102,6 +102,12 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
     return rows;
 }
 
+static NSString *letterFor(NSString *title) {
+    NSString *f = [title stringByFoldingWithOptions:NSDiacriticInsensitiveSearch locale:nil].uppercaseString;
+    unichar c = f.length ? [f characterAtIndex:0] : '#';
+    return (c >= 'A' && c <= 'Z') ? [NSString stringWithFormat:@"%C", c] : @"#";
+}
+
 // ---------- Track ----------
 @interface Track : NSObject
 @property (copy) NSString *path, *title, *artist;
@@ -129,6 +135,9 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
 @interface Player : NSObject {
     AVAudioEngine *_engine; AVAudioPlayerNode *_node; AVAudioFile *_file;
     NSInteger _gen, _waveGen; AVAudioFramePosition _startFrame; double _sr, _pausedAt; BOOL _loaded;
+    AVAudioPlayerNode *_a, *_b, *_old; AVAudioMixerNode *_bus; AVAudioUnitTimePitch *_tp; AVAudioUnitEQ *_eq;
+    AVAudioFramePosition _endFrame; double _fadeLen, _fadeDone;
+    float _levels[24];
 }
 @property (nonatomic, strong) NSArray<Track *> *library, *queue;
 @property (nonatomic) NSInteger index;
@@ -136,6 +145,11 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *favs;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSString *> *> *lists;
 - (void)saveLists;
+@property (nonatomic) NSInteger added;
+@property (nonatomic, strong) NSDate *sleepAt;
+@property BOOL visualizing;
+- (float)level:(int)i;
+- (void)applySound; - (void)enqueue:(Track *)t next:(BOOL)n; - (void)jump:(NSInteger)i;
 @property (nonatomic, strong) UIColor *accent;
 @property (nonatomic, strong) UIImage *currentArt;
 @property (nonatomic, strong) NSArray<NSNumber *> *wave;
@@ -160,7 +174,26 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
     _lists = [NSMutableDictionary dictionaryWithDictionary:[NSUserDefaults.standardUserDefaults dictionaryForKey:@"playlists"] ?: @{}];
     AVAudioSession *s = AVAudioSession.sharedInstance;
     [s setCategory:AVAudioSessionCategoryPlayback error:nil]; [s setActive:YES error:nil];
-    _engine = [AVAudioEngine new]; _node = [AVAudioPlayerNode new]; [_engine attachNode:_node];
+    _engine = [AVAudioEngine new]; _a = [AVAudioPlayerNode new]; _b = [AVAudioPlayerNode new]; _node = _a;
+    _bus = [AVAudioMixerNode new]; _tp = [AVAudioUnitTimePitch new]; _eq = [[AVAudioUnitEQ alloc] initWithNumberOfBands:6];
+    for (AVAudioNode *n in @[_a, _b, _bus, _tp, _eq]) [_engine attachNode:n];
+    AVAudioFormat *fmt = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:44100 channels:2];
+    [_engine connect:_bus to:_tp format:fmt]; [_engine connect:_tp to:_eq format:fmt]; [_engine connect:_eq to:_engine.mainMixerNode format:fmt];
+    [NSUserDefaults.standardUserDefaults registerDefaults:@{@"speed": @1, @"xfSec": @5}];
+    [self applySound];
+    [_eq installTapOnBus:0 bufferSize:1024 format:nil block:^(AVAudioPCMBuffer *buf, AVAudioTime *when) {
+        if (!self.visualizing) return;
+        float *x = buf.floatChannelData[0]; int n = MIN(1024, (int)buf.frameLength);
+        if (n < 1) return;
+        for (int b = 0; b < 24; b++) {   // Goertzel filter: strength of one frequency, 60 Hz to 14 kHz
+            double hz = 60 * pow(14000.0 / 60, b / 23.0), k = 2 * cos(2 * M_PI * hz / buf.format.sampleRate), s1 = 0, s2 = 0;
+            for (int i = 0; i < n; i++) { double s0 = x[i] + k * s1 - s2; s2 = s1; s1 = s0; }
+            double mag = 2 * sqrt(MAX(0, s1 * s1 + s2 * s2 - k * s1 * s2)) / n;
+            self->_levels[b] = MAX(0, MIN(1, (20 * log10(mag + 1e-7) + 60) / 50));
+        }
+    }];
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.05 repeats:YES block:^(NSTimer *x) { [self tick]; }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
 
     MPRemoteCommandCenter *rc = MPRemoteCommandCenter.sharedCommandCenter;
     [rc.playCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) { if (!self.playing) [self toggle]; return MPRemoteCommandHandlerStatusSuccess; }];
@@ -187,7 +220,8 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
             [tracks addObject:t];
         }
     }
-    NSComparisonResult (^cmp)(Track *, Track *) = ^NSComparisonResult(Track *a, Track *b) { return [a.title localizedCaseInsensitiveCompare:b.title]; };
+    NSComparisonResult (^cmp)(Track *, Track *) = ^NSComparisonResult(Track *a, Track *b) { NSComparisonResult r = [letterFor(a.title) compare:letterFor(b.title)];
+        return r != NSOrderedSame ? r : [a.title localizedStandardCompare:b.title]; };
     self.library = [tracks sortedArrayUsingComparator:cmp];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         int i = 0;
@@ -199,36 +233,101 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
     });
 }
 
-- (void)playQueue:(NSArray<Track *> *)q index:(NSInteger)i { self.queue = q; [self playIndex:i]; }
+- (void)playQueue:(NSArray<Track *> *)q index:(NSInteger)i { self.queue = q; _added = 0; [self playIndex:i]; }
 
-- (void)playIndex:(NSInteger)i {
+- (float)level:(int)i { return self.playing ? _levels[i] : 0; }
+- (void)applySound {
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    _tp.rate = [d floatForKey:@"speed"]; _tp.pitch = [d floatForKey:@"pitch"] * 100;
+    float hz[6] = {60, 150, 400, 1000, 2400, 15000};
+    for (int i = 0; i < 6; i++) {
+        AVAudioUnitEQFilterParameters *b = _eq.bands[i];
+        b.filterType = AVAudioUnitEQFilterTypeParametric; b.frequency = hz[i]; b.bandwidth = 1; b.bypass = NO;
+        b.gain = [d floatForKey:[NSString stringWithFormat:@"eq%d", i]];
+    }
+}
+- (void)playIndex:(NSInteger)i { [self load:i overlap:0]; }
+- (void)load:(NSInteger)i overlap:(double)overlap {
     if (i < 0 || i >= (NSInteger)_queue.count) return;
     Track *t = _queue[i];
     AVAudioFile *f = [[AVAudioFile alloc] initForReading:[NSURL fileURLWithPath:t.path] error:nil];
     if (!f) return;
-    _gen++; _waveGen++; [_node stop]; [_engine stop];
+    _gen++; _waveGen++; _fadeLen = 0;
+    if (overlap > 0) { _old = _node; _node = (_node == _a) ? _b : _a; }
+    else { [_a stop]; [_b stop]; }
+    [_node stop];
     _index = i; _file = f; _sr = f.processingFormat.sampleRate; _loaded = YES;
     [_engine disconnectNodeOutput:_node];
-    [_engine connect:_node to:_engine.mainMixerNode format:f.processingFormat];
-    [_engine startAndReturnError:nil];
+    [_engine connect:_node to:_bus fromBus:0 toBus:(_node == _a ? 0 : 1) format:f.processingFormat];
+    if (!_engine.isRunning) [_engine startAndReturnError:nil];
+    AVAudioFramePosition first = 0; _endFrame = f.length;
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"gapless"]) {
+        first = [self edge:f fromEnd:NO]; _endFrame = [self edge:f fromEnd:YES];
+        if (_endFrame <= first) { first = 0; _endFrame = f.length; }
+    }
+    BOOL fade = overlap > 0 && [NSUserDefaults.standardUserDefaults boolForKey:@"xfOn"];
+    if (fade) { _fadeLen = overlap; _fadeDone = 0; }
+    _node.volume = fade ? 0 : 1;
     self.currentArt = [t fullArt]; self.wave = nil;
     self.accent = accentFromImage(self.currentArt, t.path);
-    [self startAt:0];
+    [self startAt:first];
     [self post:kTrackChanged]; [self changed];
     [self computeWave:t.path gen:_waveGen];
 }
-
+// Finds where the sound starts (or ends) so silent padding can be skipped.
+- (AVAudioFramePosition)edge:(AVAudioFile *)f fromEnd:(BOOL)end {
+    AVAudioFramePosition span = MIN(f.length, (AVAudioFramePosition)(f.processingFormat.sampleRate * 8));
+    AVAudioPCMBuffer *buf = [[AVAudioPCMBuffer alloc] initWithPCMFormat:f.processingFormat frameCapacity:(AVAudioFrameCount)span];
+    f.framePosition = end ? f.length - span : 0;
+    AVAudioFramePosition from = f.framePosition;
+    if (![f readIntoBuffer:buf error:nil]) return end ? f.length : 0;
+    float *p = buf.floatChannelData[0]; long n = buf.frameLength;
+    for (long k = 0; k < n; k++) {
+        long j = end ? n - 1 - k : k;
+        if (fabsf(p[j]) > 0.003f) return from + j + (end ? 1 : 0);
+    }
+    return end ? f.length : 0;
+}
 - (void)startAt:(AVAudioFramePosition)frame {
     NSInteger g = ++_gen; [_node stop];
     _startFrame = frame; _pausedAt = frame / _sr;
-    AVAudioFrameCount n = (AVAudioFrameCount)(_file.length - frame);
-    [_node scheduleSegment:_file startingFrame:frame frameCount:n atTime:nil completionHandler:^{
-        dispatch_async(dispatch_get_main_queue(), ^{ if (g == self->_gen) [self trackEnded]; });
+    if (frame >= _endFrame) _endFrame = _file.length;
+    [_node scheduleSegment:_file startingFrame:frame frameCount:(AVAudioFrameCount)(_endFrame - frame) atTime:nil completionHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{ if (g == self->_gen) [self advance:0]; });
     }];
     [_node play];
 }
-
-- (void)trackEnded { if (_repeatOn) [self playIndex:_index]; else [self next]; }
+- (NSInteger)nextIndex {
+    NSInteger c = (NSInteger)_queue.count;
+    if (_added == 0 && _shuffleOn && c > 1) { NSInteger n; do { n = arc4random_uniform((uint32_t)c); } while (n == _index); return n; }
+    return (_index + 1) % c;
+}
+- (void)advance:(double)overlap {
+    if (!_queue.count) return;
+    NSInteger n = _repeatOn ? _index : [self nextIndex];
+    if (!_repeatOn && _added > 0) _added--;
+    [self load:n overlap:overlap];
+}
+- (void)tick {
+    if (_sleepAt && _sleepAt.timeIntervalSinceNow <= 0) { _sleepAt = nil; if (self.playing) [self toggle]; return; }
+    if (!self.playing) return;
+    if (_fadeLen > 0) {
+        _fadeDone += 0.05; double x = MIN(1, _fadeDone / _fadeLen);
+        _node.volume = sin(x * M_PI_2); _old.volume = cos(x * M_PI_2);
+        if (x >= 1) { [_old stop]; _fadeLen = 0; }
+        return;
+    }
+    NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
+    double ov = [d boolForKey:@"xfOn"] ? [d floatForKey:@"xfSec"] : ([d boolForKey:@"gapless"] ? 0.1 : 0);
+    if (ov > 0 && self.duration > ov * 2 && (_endFrame / _sr - self.currentTime) / _tp.rate <= ov) [self advance:ov];
+}
+- (void)jump:(NSInteger)i { _added = 0; [self playIndex:i]; }
+- (void)enqueue:(Track *)t next:(BOOL)n {
+    if (!self.current) { [self playQueue:@[t] index:0]; return; }
+    NSMutableArray *q = [_queue mutableCopy];
+    [q insertObject:t atIndex:MIN((NSInteger)q.count, _index + 1 + (n ? 0 : _added))];
+    self.queue = q; _added++; [self post:kStateChanged];
+}
 
 - (double)duration { return _loaded ? _file.length / _sr : 0; }
 - (double)currentTime {
@@ -241,17 +340,11 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
 
 - (void)toggle {
     if (!_loaded) return;
-    if (_node.isPlaying) { _pausedAt = self.currentTime; [_node pause]; }
-    else { if (!_engine.isRunning) [_engine startAndReturnError:nil]; [_node play]; }
+    if (_node.isPlaying) { _pausedAt = self.currentTime; [_node pause]; [_old pause]; }
+    else { if (!_engine.isRunning) [_engine startAndReturnError:nil]; [_node play]; if (_fadeLen > 0) [_old play]; }
     [self changed];
 }
-- (void)next {
-    if (!_queue.count) return;
-    NSInteger n;
-    if (_shuffleOn && _queue.count > 1) { do { n = arc4random_uniform((uint32_t)_queue.count); } while (n == _index); }
-    else n = (_index + 1) % (NSInteger)_queue.count;
-    [self playIndex:n];
-}
+- (void)next { if (!_queue.count) return; NSInteger n = [self nextIndex]; if (_added > 0) _added--; [self playIndex:n]; }
 - (void)prev {
     if (!_queue.count) return;
     if (self.currentTime > 3) { [self seekFraction:0]; return; }
@@ -261,6 +354,7 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
 - (void)seekFraction:(double)f {
     if (!_loaded) return;
     BOOL was = _node.isPlaying;
+    [_old stop]; _fadeLen = 0; _node.volume = 1;
     [self startAt:(AVAudioFramePosition)(MAX(0, MIN(0.999, f)) * _file.length)];
     if (!was) [_node pause];
     [self changed];
@@ -316,7 +410,7 @@ static NSArray<NSArray<NSString *> *> *parseCSV(NSString *text) {
     Track *t = self.current; if (!t || !_loaded) return;
     NSMutableDictionary *d = [@{ MPMediaItemPropertyTitle: t.title ?: @"", MPMediaItemPropertyArtist: t.artist ?: @"",
         MPMediaItemPropertyPlaybackDuration: @(self.duration), MPNowPlayingInfoPropertyElapsedPlaybackTime: @(self.currentTime),
-        MPNowPlayingInfoPropertyPlaybackRate: @(self.playing ? 1.0 : 0.0) } mutableCopy];
+        MPNowPlayingInfoPropertyPlaybackRate: @(self.playing ? _tp.rate : 0.0) } mutableCopy];
     UIImage *art = _currentArt;
     if (art) d[MPMediaItemPropertyArtwork] = [[MPMediaItemArtwork alloc] initWithBoundsSize:art.size requestHandler:^UIImage *(CGSize s) { return art; }];
     MPNowPlayingInfoCenter.defaultCenter.nowPlayingInfo = d;
@@ -455,12 +549,160 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
 }
 @end
 
+// ---------- Queue ----------
+@interface QueueVC : UITableViewController
+@end
+@implementation QueueVC
+- (void)viewDidLoad {
+    [super viewDidLoad]; self.title = @"Queue";
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
+    self.navigationItem.rightBarButtonItems = @[self.editButtonItem, [[UIBarButtonItem alloc] initWithTitle:@"Options" style:UIBarButtonItemStylePlain target:self action:@selector(options)]];
+    [NSNotificationCenter.defaultCenter addObserver:self.tableView selector:@selector(reloadData) name:kTrackChanged object:nil];
+}
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self.tableView]; }
+- (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (NSInteger)start { return MAX(0, PL.index); }
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)s { return PL.current ? PL.queue.count - [self start] : 0; }
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:nil];
+    Track *t = PL.queue[[self start] + ip.row];
+    c.textLabel.text = t.title; c.detailTextLabel.text = ip.row ? t.artist : @"Now playing";
+    return c;
+}
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip { [PL jump:[self start] + ip.row]; }
+- (BOOL)tableView:(UITableView *)tv canEditRowAtIndexPath:(NSIndexPath *)ip { return ip.row > 0; }
+- (NSIndexPath *)tableView:(UITableView *)tv targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)a toProposedIndexPath:(NSIndexPath *)b { return b.row ? b : a; }
+- (void)tableView:(UITableView *)tv moveRowAtIndexPath:(NSIndexPath *)a toIndexPath:(NSIndexPath *)b {
+    NSMutableArray *q = [PL.queue mutableCopy]; Track *t = q[[self start] + a.row];
+    [q removeObjectAtIndex:[self start] + a.row]; [q insertObject:t atIndex:[self start] + b.row]; PL.queue = q; PL.added = 0;
+}
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)st forRowAtIndexPath:(NSIndexPath *)ip {
+    NSMutableArray *q = [PL.queue mutableCopy]; [q removeObjectAtIndex:[self start] + ip.row]; PL.queue = q; PL.added = 0; [tv reloadData];
+}
+- (void)options {
+    if (!PL.current) return;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [a addAction:[UIAlertAction actionWithTitle:@"Shuffle upcoming" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSMutableArray *q = [PL.queue mutableCopy];
+        for (NSInteger i = q.count - 1; i > PL.index + 1; i--) [q exchangeObjectAtIndex:i withObjectAtIndex:PL.index + 1 + arc4random_uniform((uint32_t)(i - PL.index))];
+        PL.queue = q; PL.added = 0; [self.tableView reloadData];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Save as playlist" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"MMM d, HH:mm:ss";
+        PL.lists[[@"Queue " stringByAppendingString:[df stringFromDate:NSDate.date]]] = [PL.queue valueForKey:@"path"]; [PL saveLists];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Clear upcoming" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        PL.queue = [PL.queue subarrayWithRange:NSMakeRange(0, PL.index + 1)]; PL.added = 0; [self.tableView reloadData];
+    }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+@end
+
+// ---------- Settings ----------
+@interface SettingsVC : UIViewController { UIScrollView *_scroll; CGFloat _y; }
+@end
+@implementation SettingsVC
+- (void)viewDidLoad {
+    [super viewDidLoad]; self.title = @"Settings"; self.view.backgroundColor = UIColor.whiteColor;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(done)];
+    self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Reset sound" style:UIBarButtonItemStylePlain target:self action:@selector(reset)];
+    _scroll = [[UIScrollView alloc] initWithFrame:self.view.bounds];
+    _scroll.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight; [self.view addSubview:_scroll];
+    [self build];
+}
+- (void)done { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (UILabel *)text:(NSString *)t {
+    UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(20, _y, UIScreen.mainScreen.bounds.size.width - 40, 30)];
+    l.text = t; [_scroll addSubview:l]; _y += 32; return l;
+}
+- (void)toggleRow:(NSString *)title key:(NSString *)key {
+    UILabel *l = [self text:title];
+    UISwitch *w = [UISwitch new]; w.frame = CGRectMake(CGRectGetMaxX(l.frame) - 51, l.frame.origin.y, 51, 31);
+    w.on = [NSUserDefaults.standardUserDefaults boolForKey:key]; w.accessibilityIdentifier = key;
+    [w addTarget:self action:@selector(flip:) forControlEvents:UIControlEventValueChanged]; [_scroll addSubview:w]; _y += 6;
+}
+- (void)slider:(NSString *)title key:(NSString *)key min:(float)lo max:(float)hi {
+    UILabel *l = [self text:@""];
+    UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(20, _y, l.frame.size.width, 30)];
+    s.minimumValue = lo; s.maximumValue = hi; s.value = [NSUserDefaults.standardUserDefaults floatForKey:key]; s.accessibilityIdentifier = key; s.accessibilityLabel = title;
+    l.text = [NSString stringWithFormat:@"%@: %.2f", title, s.value]; s.tag = l.hash;
+    [s addTarget:self action:@selector(slid:) forControlEvents:UIControlEventValueChanged]; [_scroll addSubview:s]; _y += 38;
+}
+- (void)build {
+    _y = 16;
+    [self toggleRow:@"Crossfade" key:@"xfOn"];
+    [self slider:@"Crossfade seconds" key:@"xfSec" min:1 max:12];
+    [self toggleRow:@"Gapless playback" key:@"gapless"];
+    [self text:@"Sleep timer (minutes)"];
+    UISegmentedControl *g = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"15", @"30", @"45", @"60"]];
+    g.frame = CGRectMake(20, _y, UIScreen.mainScreen.bounds.size.width - 40, 30);
+    [g addTarget:self action:@selector(sleep:) forControlEvents:UIControlEventValueChanged]; [_scroll addSubview:g]; _y += 46;
+    if (PL.sleepAt) [self text:[NSString stringWithFormat:@"%.0f min remaining", ceil(PL.sleepAt.timeIntervalSinceNow / 60)]];
+    else g.selectedSegmentIndex = 0;
+    [self slider:@"Speed" key:@"speed" min:0.5 max:2];
+    [self slider:@"Pitch (semitones)" key:@"pitch" min:-12 max:12];
+    [self text:@"Equalizer (dB)"];
+    NSArray *names = @[@"60 Hz", @"150 Hz", @"400 Hz", @"1 kHz", @"2.4 kHz", @"15 kHz"];
+    for (int i = 0; i < 6; i++) [self slider:names[i] key:[NSString stringWithFormat:@"eq%d", i] min:-12 max:12];
+    _scroll.contentSize = CGSizeMake(0, _y + 30);
+}
+- (void)flip:(UISwitch *)w { [NSUserDefaults.standardUserDefaults setBool:w.on forKey:w.accessibilityIdentifier]; }
+- (void)slid:(UISlider *)s {
+    [NSUserDefaults.standardUserDefaults setFloat:s.value forKey:s.accessibilityIdentifier]; [PL applySound];
+    for (UIView *v in _scroll.subviews)
+        if ([v isKindOfClass:UILabel.class] && (NSInteger)v.hash == s.tag) ((UILabel *)v).text = [NSString stringWithFormat:@"%@: %.2f", s.accessibilityLabel, s.value];
+}
+- (void)sleep:(UISegmentedControl *)g {
+    NSInteger m = g.selectedSegmentIndex * 15;
+    PL.sleepAt = m ? [NSDate dateWithTimeIntervalSinceNow:m * 60] : nil;
+}
+- (void)reset {
+    for (NSString *k in @[@"speed", @"pitch", @"eq0", @"eq1", @"eq2", @"eq3", @"eq4", @"eq5"]) [NSUserDefaults.standardUserDefaults removeObjectForKey:k];
+    [PL applySound];
+    for (UIView *v in [_scroll.subviews copy]) [v removeFromSuperview];
+    [self build];
+}
+@end
+
+@interface UIViewController (JBMenus)
+- (void)openQueue; - (void)openSettings; - (UIButton *)topButton:(NSString *)t action:(SEL)a;
+@end
+@implementation UIViewController (JBMenus)
+- (void)openQueue { [self presentViewController:[[UINavigationController alloc] initWithRootViewController:[QueueVC new]] animated:YES completion:nil]; }
+- (void)openSettings { [self presentViewController:[[UINavigationController alloc] initWithRootViewController:[SettingsVC new]] animated:YES completion:nil]; }
+- (UIButton *)topButton:(NSString *)t action:(SEL)a {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem]; [b setTitle:t forState:UIControlStateNormal]; b.tintColor = UIColor.whiteColor;
+    b.titleLabel.font = [UIFont systemFontOfSize:t.length > 2 ? 16 : 26];
+    [b addTarget:self action:a forControlEvents:UIControlEventTouchUpInside]; [self.view addSubview:b]; return b;
+}
+@end
+
+// ---------- Visualizer ----------
+@interface VisualizerView : UIView { CGFloat _shown[24]; }
+- (void)step;
+@end
+@implementation VisualizerView
+- (void)step {
+    for (int i = 0; i < 24; i++) _shown[i] = MAX([PL level:i], _shown[i] * 0.85);  // fast rise, slow fall
+    [self setNeedsDisplay];
+}
+- (void)drawRect:(CGRect)rect {
+    CGFloat W = self.bounds.size.width, H = self.bounds.size.height, slot = (W - 20) / 24;
+    for (int i = 0; i < 24; i++) {
+        CGFloat h = MAX(4, _shown[i] * (H - 40));
+        [[PL.accent colorWithAlphaComponent:0.55 + 0.45 * _shown[i]] setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(10 + i * slot + 1, H - 20 - h, slot - 2, h) cornerRadius:2] fill];
+    }
+}
+@end
+
 // ---------- Now Playing screen ----------
 @interface NowPlayingVC : UIViewController {
     CAGradientLayer *_grad; UIImageView *_bgArt, *_art; UIVisualEffectView *_blur;
     UILabel *_note, *_title, *_artist, *_t1, *_t2; WaveView *_wave;
     IconButton *_menu, *_prev, *_play, *_next, *_heart, *_rep, *_shuf, *_vl, *_vh;
-    MPVolumeView *_vol; CADisplayLink *_link; BOOL _dragging;
+    UIButton *_qb, *_sb; UIView *_card; VisualizerView *_viz; MPVolumeView *_vol; CADisplayLink *_link; BOOL _dragging;
 }
 @end
 @implementation NowPlayingVC
@@ -480,7 +722,10 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _bgArt = [UIImageView new]; _bgArt.contentMode = UIViewContentModeScaleAspectFill; _bgArt.clipsToBounds = YES; _bgArt.alpha = 0.22; [self.view addSubview:_bgArt];
     _blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleDark]]; [self.view addSubview:_blur];
     _art = [UIImageView new]; _art.contentMode = UIViewContentModeScaleAspectFill; _art.clipsToBounds = YES;
-    _art.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1]; _art.layer.cornerRadius = 4; [self.view addSubview:_art];
+    _art.backgroundColor = [UIColor colorWithWhite:0.25 alpha:1]; _art.layer.cornerRadius = 4;
+    _card = [UIView new]; [self.view addSubview:_card]; [_card addSubview:_art];
+    _viz = [VisualizerView new]; _viz.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1]; _viz.layer.cornerRadius = 4; _viz.clipsToBounds = YES; _viz.hidden = YES; [_card addSubview:_viz];
+    [_card addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(flipArt)]];
     _note = [UILabel new]; _note.text = @"♪"; _note.font = [UIFont systemFontOfSize:90]; _note.textColor = [UIColor colorWithWhite:0.5 alpha:1]; _note.textAlignment = NSTextAlignmentCenter; [_art addSubview:_note];
     _title = [self label:22 color:UIColor.whiteColor]; _artist = [self label:12 color:[UIColor colorWithWhite:0.75 alpha:1]];
     _t1 = [self label:12 color:[UIColor colorWithWhite:0.8 alpha:1]]; _t1.textAlignment = NSTextAlignmentRight;
@@ -493,6 +738,7 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
         if (ended) [PL seekFraction:p]; else s->_t1.text = fmtTime(p * PL.duration);
     };
     _menu = [self icon:IconMenu action:@selector(back)];
+    _qb = [self topButton:@"Queue" action:@selector(openQueue)]; _sb = [self topButton:@"⚙︎" action:@selector(openSettings)];
     _prev = [self icon:IconPrev action:@selector(doPrev)];
     _next = [self icon:IconNext action:@selector(doNext)];
     _play = [self icon:IconPlay action:@selector(doToggle)]; _play.inset = 24; _play.clipsToBounds = YES;
@@ -515,7 +761,7 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick)];
     _link.preferredFramesPerSecond = 20; [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
 }
-- (void)viewWillDisappear:(BOOL)a { [super viewWillDisappear:a]; [_link invalidate]; _link = nil; }
+- (void)viewWillDisappear:(BOOL)a { [super viewWillDisappear:a]; [_link invalidate]; _link = nil; PL.visualizing = NO; }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
@@ -523,8 +769,9 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     CGFloat top = self.view.safeAreaInsets.top, bot = self.view.safeAreaInsets.bottom;
     _grad.frame = _bgArt.frame = _blur.frame = self.view.bounds;
     _menu.frame = CGRectMake(20, top + 14, 28, 24);
+    _sb.frame = CGRectMake(W - 52, top + 8, 36, 36); _qb.frame = CGRectMake(W - 116, top + 8, 60, 36);
     CGFloat side = MIN(W * 0.62, H * 0.34), y = top + 62;
-    _art.frame = CGRectMake((W - side) / 2, y, side, side); _note.frame = _art.bounds; y += side + 18;
+    _card.frame = CGRectMake((W - side) / 2, y, side, side); _art.frame = _viz.frame = _card.bounds; _note.frame = _art.bounds; y += side + 18;
     _title.frame = CGRectMake(24, y, W - 48, 30); y += 32;
     _artist.frame = CGRectMake(24, y, W - 48, 18); y += 34;
     _wave.frame = CGRectMake(24, y, W - 48, 56); y += 60;
@@ -540,6 +787,13 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _shuf.frame = CGRectMake(sx, rowY, 26, 24); _vh.frame = CGRectMake(vx, rowY, 24, 24);
     _vol.frame = CGRectMake(115, rowY - 3, vx - 8 - 115, 30);
     [self styleVolume];
+}
+
+- (void)flipArt {
+    BOOL toViz = _viz.hidden;
+    [UIView transitionWithView:_card duration:0.45 options:UIViewAnimationOptionTransitionFlipFromRight animations:^{
+        self->_viz.hidden = !toViz; self->_art.hidden = toViz;
+    } completion:nil];
 }
 
 - (void)styleVolume {
@@ -578,6 +832,7 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
 }
 
 - (void)tick {
+    PL.visualizing = !_viz.hidden; if (!_viz.hidden) [_viz step];
     Player *p = PL; double d = p.duration;
     if (!_dragging) { double c = p.currentTime; _wave.progress = d > 0 ? c / d : 0; _t1.text = fmtTime(c); }
     _t2.text = fmtTime(d);
@@ -595,7 +850,7 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
 
 // ---------- Library screen ----------
 @interface LibraryVC : UIViewController <UITableViewDataSource, UITableViewDelegate, UISearchBarDelegate> {
-    UISearchBar *_search; UIButton *_back; NSString *_openList; NSArray<NSString *> *_names;
+    UIButton *_qb, *_sb; UISearchBar *_search; UIButton *_back; NSString *_openList; NSArray<NSString *> *_names;
     CAGradientLayer *_grad; UILabel *_head, *_sub, *_empty; UISegmentedControl *_seg; UITableView *_table;
     IconButton *_shufAll, *_miniPlay; UIView *_mini; UIImageView *_miniArt; UILabel *_miniTitle, *_miniArtist;
     NSArray<Track *> *_shown;
@@ -612,11 +867,13 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     _head = [UILabel new]; _head.text = @"Library"; _head.font = [UIFont boldSystemFontOfSize:34]; _head.textColor = UIColor.whiteColor; [self.view addSubview:_head];
     _sub = [UILabel new]; _sub.font = [UIFont systemFontOfSize:13]; _sub.textColor = [UIColor colorWithWhite:0.7 alpha:1]; [self.view addSubview:_sub];
     _shufAll = [[IconButton alloc] initWithIcon:IconShuffle]; [_shufAll addTarget:self action:@selector(shuffleAll) forControlEvents:UIControlEventTouchUpInside]; [self.view addSubview:_shufAll];
+    _qb = [self topButton:@"Queue" action:@selector(openQueue)]; _sb = [self topButton:@"⚙︎" action:@selector(openSettings)];
     _seg = [[UISegmentedControl alloc] initWithItems:@[@"All songs", @"Favorites", @"Playlists"]]; _seg.selectedSegmentIndex = 0;
     [_seg addTarget:self action:@selector(segChanged) forControlEvents:UIControlEventValueChanged]; [self.view addSubview:_seg];
     _table = [UITableView new]; _table.backgroundColor = UIColor.clearColor; _table.dataSource = self; _table.delegate = self;
     _table.rowHeight = 66; _table.separatorColor = [UIColor colorWithWhite:1 alpha:0.12]; _table.separatorInset = UIEdgeInsetsMake(0, 90, 0, 0);
-    _table.tableFooterView = [UIView new]; [self.view addSubview:_table];
+    _table.tableFooterView = [UIView new];
+    _table.sectionIndexBackgroundColor = UIColor.clearColor; _table.sectionIndexColor = UIColor.whiteColor; [self.view addSubview:_table];
     _table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     [_table addGestureRecognizer:[[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(longPress:)]];
     _search = [UISearchBar new]; _search.searchBarStyle = UISearchBarStyleMinimal; _search.barStyle = UIBarStyleBlack;
@@ -645,7 +902,8 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     CGFloat W = self.view.bounds.size.width, H = self.view.bounds.size.height;
     CGFloat top = self.view.safeAreaInsets.top, bot = self.view.safeAreaInsets.bottom;
     _grad.frame = self.view.bounds;
-    _head.frame = CGRectMake(24, top + 12, W - 100, 40); _sub.frame = CGRectMake(24, top + 52, W - 100, 18);
+    _sb.frame = CGRectMake(W - 100, top + 18, 36, 36); _qb.frame = CGRectMake(W - 166, top + 18, 60, 36);
+    _head.frame = CGRectMake(24, top + 12, W - 196, 40); _head.adjustsFontSizeToFitWidth = YES; _sub.frame = CGRectMake(24, top + 52, W - 100, 18);
     _shufAll.frame = CGRectMake(W - 24 - 30, top + 24, 30, 24);
     _seg.frame = CGRectMake(24, top + 82, W - 48, 30);
     _search.frame = CGRectMake(16, top + 116, W - 32, 44); _back.frame = CGRectMake(24, top + 50, 160, 24);
@@ -821,9 +1079,11 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
     if (!ip) return;
     [_search resignFirstResponder];
     Track *t = _shown[ip.row]; NSString *path = t.path;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:t.title message:@"Add to playlist" preferredStyle:UIAlertControllerStyleActionSheet];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:t.title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
+    [a addAction:[UIAlertAction actionWithTitle:@"Play next" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [PL enqueue:t next:YES]; }]];
+    [a addAction:[UIAlertAction actionWithTitle:@"Add to queue" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [PL enqueue:t next:NO]; }]];
     for (NSString *n in [PL.lists.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)])
-        [a addAction:[UIAlertAction actionWithTitle:n style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self add:path to:n]; }]];
+        [a addAction:[UIAlertAction actionWithTitle:[@"Add to " stringByAppendingString:n] style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self add:path to:n]; }]];
     [a addAction:[UIAlertAction actionWithTitle:@"New playlist…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [self newPlaylistWith:path]; }]];
     [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     a.popoverPresentationController.sourceView = _table;
@@ -841,6 +1101,19 @@ static void addArrow(UIBezierPath *ln, UIBezierPath *fl, CGPoint from, CGPoint t
         [items removeObject:_shown[ip.row].path]; PL.lists[_openList] = items;
     }
     [PL saveLists]; [self refresh];
+}
+- (NSArray<NSString *> *)sectionIndexTitlesForTableView:(UITableView *)tv {
+    if (_seg.selectedSegmentIndex == 2 || _search.text.length || !_shown.count) return nil;
+    NSMutableArray<NSString *> *letters = [NSMutableArray arrayWithObject:@"#"];
+    for (unichar c = 'A'; c <= 'Z'; c++) [letters addObject:[NSString stringWithFormat:@"%C", c]];
+    return letters;
+}
+- (NSInteger)tableView:(UITableView *)tv sectionForSectionIndexTitle:(NSString *)title atIndex:(NSInteger)index {
+    if (!_shown.count) return NSNotFound;
+    NSUInteger row = 0;
+    while (row + 1 < _shown.count && [letterFor(_shown[row].title) compare:title] == NSOrderedAscending) row++;
+    [tv scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:0] atScrollPosition:UITableViewScrollPositionTop animated:NO];
+    return NSNotFound;  // already scrolled; the list is a single section
 }
 - (void)openPlayer { [self.navigationController pushViewController:[NowPlayingVC new] animated:YES]; }
 - (void)miniToggle { [PL toggle]; }
